@@ -1,6 +1,7 @@
 package com.timeline.gameturbo
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -20,6 +21,8 @@ class MainActivity : Activity() {
 
     private lateinit var statusText: TextView
     private lateinit var logText: TextView
+    private lateinit var ramLabel: TextView
+    private lateinit var turboSwitch: Switch
     private var appButton: Button? = null
     private var wifiSwitch: Switch? = null
 
@@ -48,6 +51,34 @@ class MainActivity : Activity() {
         root.addView(Button(this).apply {
             text = "Conectar con Shizuku"
             setOnClickListener { requestShizuku() }
+        })
+
+        root.addView(title("Rendimiento"))
+        ramLabel = label(memText())
+        root.addView(ramLabel)
+        root.addView(Button(this).apply {
+            text = "🧹 Limpiar memoria"
+            setOnClickListener { cleanRam() }
+        })
+        turboSwitch = Switch(this).apply {
+            text = "⚡ Modo Turbo (quitar animaciones)"
+            setOnClickListener {
+                val v = if (isChecked) "0" else "1"
+                run("settings put global window_animation_scale $v ; settings put global transition_animation_scale $v ; settings put global animator_duration_scale $v",
+                    if (isChecked) "Modo Turbo activado" else "Modo Turbo desactivado")
+            }
+        }
+        root.addView(turboSwitch)
+        root.addView(Button(this).apply {
+            text = "🛑 Quitar procesos innecesarios"
+            setOnClickListener { pickBackgroundApps() }
+        })
+        root.addView(Button(this).apply {
+            text = "Desbloquear todas las apps"
+            setOnClickListener {
+                run("for p in $(pm list packages -3 | cut -d: -f2); do appops set \$p RUN_IN_BACKGROUND allow; done",
+                    "Todas las apps desbloqueadas")
+            }
         })
 
         root.addView(title("Depuración inalámbrica"))
@@ -162,11 +193,14 @@ class MainActivity : Activity() {
             !shizukuReady() -> "⚠ Falta dar permiso de Shizuku."
             else -> "✅ Shizuku conectado"
         }
-        val sw = wifiSwitch
-        if (sw != null && shizukuReady()) {
+        if (shizukuReady()) {
             thread {
-                val v = exec("settings get global adb_wifi_enabled").trim()
-                runOnUiThread { sw.isChecked = v == "1" }
+                val anim = exec("settings get global animator_duration_scale").trim()
+                val wifi = if (wifiSwitch != null) exec("settings get global adb_wifi_enabled").trim() else ""
+                runOnUiThread {
+                    turboSwitch.isChecked = anim == "0" || anim == "0.0"
+                    wifiSwitch?.isChecked = wifi == "1"
+                }
             }
         }
     }
@@ -179,6 +213,71 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             toast("Shizuku no disponible: ${e.message}")
         }
+    }
+
+    private fun memInfo(): ActivityManager.MemoryInfo {
+        val mi = ActivityManager.MemoryInfo()
+        (getSystemService(ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(mi)
+        return mi
+    }
+
+    private fun memText(): String {
+        val mi = memInfo()
+        return "RAM libre: ${mi.availMem / 1048576} MB de ${mi.totalMem / 1048576} MB"
+    }
+
+    private fun cleanRam() {
+        if (!shizukuReady()) return toast("Conecta Shizuku primero")
+        val before = memInfo().availMem
+        log("🧹 Limpiando memoria...")
+        thread {
+            exec("am kill-all")
+            Thread.sleep(1500)
+            val freed = ((memInfo().availMem - before) / 1048576).coerceAtLeast(0)
+            runOnUiThread {
+                ramLabel.text = memText()
+                log("✅ Memoria limpiada: $freed MB liberados")
+            }
+        }
+    }
+
+    private fun pickBackgroundApps() {
+        if (!shizukuReady()) return toast("Conecta Shizuku primero")
+        thread {
+            val skip = setOf(packageName, "moe.shizuku.privileged.api")
+            val pm = packageManager
+            val apps = exec("pm list packages -3").lines()
+                .map { it.removePrefix("package:").trim() }
+                .filter { it.isNotEmpty() && it !in skip }
+                .map { p ->
+                    val name = try { pm.getApplicationLabel(pm.getApplicationInfo(p, 0)).toString() } catch (e: Exception) { p }
+                    name to p
+                }
+                .sortedBy { it.first.lowercase() }
+            runOnUiThread { showStopDialog(apps) }
+        }
+    }
+
+    private fun showStopDialog(apps: List<Pair<String, String>>) {
+        if (apps.isEmpty()) return log("No encontré apps para detener.")
+        val checked = BooleanArray(apps.size)
+        AlertDialog.Builder(this)
+            .setTitle("Elige las apps a detener")
+            .setMultiChoiceItems(apps.map { it.first }.toTypedArray(), checked) { _, i, v -> checked[i] = v }
+            .setPositiveButton("Detener") { _, _ -> stopApps(apps, checked, false) }
+            .setNeutralButton("Detener y bloquear") { _, _ -> stopApps(apps, checked, true) }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun stopApps(apps: List<Pair<String, String>>, checked: BooleanArray, block: Boolean) {
+        val sel = apps.filterIndexed { i, _ -> checked[i] }.map { it.second }
+        if (sel.isEmpty()) return toast("No elegiste ninguna app")
+        val cmd = sel.joinToString(" ; ") { p ->
+            "am force-stop $p" + if (block) " ; appops set $p RUN_IN_BACKGROUND ignore" else ""
+        }
+        run(cmd, if (block) "${sel.size} apps detenidas y bloqueadas en segundo plano" else "${sel.size} apps detenidas")
+        ramLabel.postDelayed({ ramLabel.text = memText() }, 2000)
     }
 
     private fun applyGlobal() {
@@ -238,34 +337,4 @@ class MainActivity : Activity() {
 
     private fun exec(cmd: String): String = try {
         val m = Shizuku::class.java.getDeclaredMethod(
-            "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java)
-        m.isAccessible = true
-        val p = m.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
-        val out = p.inputStream.bufferedReader().readText() + p.errorStream.bufferedReader().readText()
-        p.waitFor()
-        out
-    } catch (e: Exception) {
-        "Error: ${e.cause?.message ?: e.message}"
-    }
-
-    private fun pct(v: Float) = when {
-        v >= 0.95f -> "100% (normal)"
-        v <= 0.55f -> "${(v * 100).toInt()}% (tipo cartón, borroso)"
-        else -> "${(v * 100).toInt()}%"
-    }
-
-    private fun title(t: String, size: Float = 18f, color: Int = Color.parseColor("#00F0FF")) =
-        TextView(this).apply { text = t; textSize = size; setTextColor(color); setPadding(0, 40, 0, 12) }
-
-    private fun label(t: String) = TextView(this).apply { text = t; textSize = 15f }
-
-    private fun log(msg: String) { logText.text = msg }
-
-    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-
-    private fun simpleSeek(onChange: (Int) -> Unit) = object : SeekBar.OnSeekBarChangeListener {
-        override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) = onChange(p)
-        override fun onStartTrackingTouch(s: SeekBar?) {}
-        override fun onStopTrackingTouch(s: SeekBar?) {}
-    }
-}
+            "newProcess", Array<String>::class.java, Array<String>::class.java, String::cl
