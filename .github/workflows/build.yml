@@ -9,6 +9,15 @@ jobs:
           git clone --depth 1 https://github.com/${{ github.repository }}.git repo
           cp -r repo/. .
           rm -rf repo
+      - name: Arreglar settings
+        run: |
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "GameTurbo"
+          include(":app")
+          EOF
+          ls -R
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
